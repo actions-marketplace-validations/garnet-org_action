@@ -1,10 +1,5 @@
-import {
-  COMMENT_MARKER,
-  mergeCommentState,
-  mergeCommentStates,
-  parseCommentState,
-  renderCommentBody,
-} from "./profile-comment.js"
+import { mergeCommentState, mergeCommentStates, parseCommentState, renderCommentBody } from "./profile-comment.js"
+import { CONTROL_PLANE_MARKERS, RUNTIME_REVIEW_MARKER } from "./runtime-review.js"
 
 /**
  * @typedef {import("./profile-comment.js").NormalizedProfile} NormalizedProfile
@@ -18,55 +13,90 @@ import {
  * @typedef {{
  *   kind: "create"
  *   body: string
- *   duplicateCommentIds: number[]
+ *   duplicateCommentIDs: number[]
  * } | {
  *   kind: "update"
  *   comment: PullRequestComment
  *   body: string
- *   duplicateCommentIds: number[]
+ *   duplicateCommentIDs: number[]
  * } | {
  *   kind: "stale"
+ * } | {
+ *   kind: "blocked-by-control-plane"
  * }} PublishCommentPlan
+ */
+
+/**
+ * @typedef {import("./profile-comment.js").RenderOptions} RenderOptions
  */
 
 /**
  * @param {PullRequestComment[]} comments
  * @param {NormalizedProfile} profile
  * @param {number} runAttempt
+ * @param {RenderOptions} [renderOptions]
  * @returns {PublishCommentPlan}
  */
-export function planPullRequestComment(comments, profile, runAttempt) {
-  const threadKey = getProfileThreadKey(profile)
-  const matchingComments = getManagedCommentsForThread(comments, threadKey)
-  const primary = matchingComments.at(-1) ?? null
-  const existingState = mergeCommentStates(
-    matchingComments.map((entry) => entry.state),
-  )
-  const mergeResult = mergeCommentState(existingState, profile, runAttempt)
-
-  if (mergeResult.kind === "stale") {
-    return { kind: "stale" }
-  }
-
-  const duplicateCommentIds = matchingComments
-    .slice(0, -1)
-    .map((entry) => entry.comment.id)
-  const body = renderCommentBody(mergeResult.state)
-
-  if (primary === null) {
-    return {
-      kind: "create",
-      body,
-      duplicateCommentIds,
+export function planPullRequestComment(comments, profile, runAttempt, renderOptions = {}) {
+    if (containsControlPlaneComment(comments)) {
+        return {
+            kind: "blocked-by-control-plane",
+        }
     }
-  }
 
-  return {
-    kind: "update",
-    comment: primary.comment,
-    body,
-    duplicateCommentIds,
-  }
+    const threadKey = getProfileThreadKey(profile)
+    const matchingComments = getManagedCommentsForThread(comments, threadKey)
+    const primary = matchingComments.at(-1) ?? null
+    const existingState = mergeCommentStates(matchingComments.map(entry => entry.state))
+    const mergeResult = mergeCommentState(existingState, profile, runAttempt)
+
+    if (mergeResult.kind === "stale") {
+        return { kind: "stale" }
+    }
+
+    const duplicateCommentIDs = matchingComments.slice(0, -1).map(entry => entry.comment.id)
+    const body = renderCommentBody(mergeResult.state, {
+        ...renderOptions,
+        firstRun: isFirstCommitLifecycle(comments, threadKey),
+    })
+
+    if (primary === null) {
+        return {
+            kind: "create",
+            body,
+            duplicateCommentIDs,
+        }
+    }
+
+    return {
+        kind: "update",
+        comment: primary.comment,
+        body,
+        duplicateCommentIDs,
+    }
+}
+
+/**
+ * The explainer's open state (v6.1 §1.4): open through the PR's ENTIRE
+ * first-commit lifecycle, collapsed from the second commit onward. The
+ * comment state marker retains the commit sha, so "still on the PR's first
+ * commit" means every prior Garnet comment on the PR belongs to the SAME
+ * commit as the incoming profile (vacuously true when none exist). A Garnet
+ * comment we cannot attribute to a commit (canonical marker but no parseable
+ * state) counts as prior history, so the explainer collapses.
+ * @param {PullRequestComment[]} comments
+ * @param {string} threadKey
+ * @returns {boolean}
+ */
+function isFirstCommitLifecycle(comments, threadKey) {
+    return comments.every(comment => {
+        const state = parseCommentState(comment.body)
+        if (state !== null) {
+            return isMatchingThread(state, threadKey)
+        }
+
+        return !comment.body.includes(RUNTIME_REVIEW_MARKER)
+    })
 }
 
 /**
@@ -75,18 +105,17 @@ export function planPullRequestComment(comments, profile, runAttempt) {
  * @returns {{ comment: PullRequestComment, state: import("./profile-comment.js").CommentState }[]}
  */
 function getManagedCommentsForThread(comments, threadKey) {
-  return comments
-    .filter((comment) => comment.body.includes(COMMENT_MARKER))
-    .map((comment) => {
-      const state = parseCommentState(comment.body)
-      if (state === null) {
-        return null
-      }
+    return comments
+        .map(comment => {
+            const state = parseCommentState(comment.body)
+            if (state === null) {
+                return null
+            }
 
-      return isMatchingThread(state, threadKey) ? { comment, state } : null
-    })
-    .filter(isPresent)
-    .toSorted((left, right) => left.comment.id - right.comment.id)
+            return isMatchingThread(state, threadKey) ? { comment, state } : null
+        })
+        .filter(isPresent)
+        .toSorted((left, right) => left.comment.id - right.comment.id)
 }
 
 /**
@@ -94,11 +123,11 @@ function getManagedCommentsForThread(comments, threadKey) {
  * @returns {string}
  */
 function getProfileThreadKey(profile) {
-  if (profile.github.sha === "") {
-    throw new Error("profile JSON is missing the GitHub commit sha")
-  }
+    if (profile.github.sha === "") {
+        throw new Error("profile JSON is missing the GitHub commit sha")
+    }
 
-  return profile.github.sha
+    return profile.github.sha
 }
 
 /**
@@ -107,12 +136,12 @@ function getProfileThreadKey(profile) {
  * @returns {boolean}
  */
 function isMatchingThread(state, threadKey) {
-  const firstProfile = state.profiles[0]
-  if (firstProfile === undefined || firstProfile.github.sha !== threadKey) {
-    return false
-  }
+    const firstProfile = state.profiles[0]
+    if (firstProfile === undefined || firstProfile.github.sha !== threadKey) {
+        return false
+    }
 
-  return state.profiles.every((profile) => profile.github.sha === threadKey)
+    return state.profiles.every(profile => profile.github.sha === threadKey)
 }
 
 /**
@@ -121,5 +150,15 @@ function isMatchingThread(state, threadKey) {
  * @returns {value is T}
  */
 function isPresent(value) {
-  return value !== null && value !== undefined
+    return value !== null && value !== undefined
+}
+
+/**
+ * @param {PullRequestComment[]} comments
+ * @returns {boolean}
+ */
+function containsControlPlaneComment(comments) {
+    return CONTROL_PLANE_MARKERS.some(/** @param {string} marker */ marker =>
+        comments.some(comment => comment.body.includes(marker)),
+    )
 }

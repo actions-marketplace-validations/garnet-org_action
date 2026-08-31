@@ -1,7 +1,28 @@
 import { z } from "zod"
-import { getOptionalRecord } from "./shared.js"
+import {
+    buildRunReview,
+    edgeCounts,
+    renderRunReview,
+    summarizeProfile,
+    pullRequestURL,
+    COMMENT_MARKER,
+    RUNTIME_REVIEW_MARKER,
+    SIZE_BUDGET,
+} from "./runtime-review.js"
 
-export const COMMENT_MARKER = "garnet-runtime-visibility"
+/** @typedef {import("./runtime-review.js").RunReview} RunReview */
+/** @typedef {import("./runtime-review.js").JobSummary} JobSummary */
+/** @typedef {import("./runtime-review.js").ReviewEdge} ReviewEdge */
+
+export const ACTION_COMMENT_MARKER = "garnet-action-pr-comment:v1"
+export const COMMIT_MARKER_PREFIX = "garnet-pr-commit:"
+export const LEGACY_COMMENT_STATE_MARKER = "garnet-runtime-visibility"
+
+const COMMENT_STATE_MARKER_PREFIX = "garnet-action-comment-state:"
+
+// GitHub rejects issue comments above this many characters; the final body
+// (rendered review plus the hidden state marker) must stay under it.
+const COMMENT_HARD_LIMIT = 65536
 
 /**
  * @typedef {"pass" | "attention" | "fail" | "unknown"} ProfileResult
@@ -20,39 +41,13 @@ export const COMMENT_MARKER = "garnet-runtime-visibility"
  */
 
 /**
- * @typedef {{ ancestry: string[] }} ProcTree
- */
-
-/**
- * @typedef {{
- *   remote_names: string[]
- *   proc_trees: ProcTree[]
- *   result: ProfileResult
- * }} EgressPeer
- */
-
-/**
- * @typedef {{
- *   total_domains: number
- *   total_connections: number
- * }} NetworkTelemetry
- */
-
-/**
- * @typedef {{
- *   id: string
- *   result: ProfileResult
- * }} AssertionSummary
- */
-
-/**
+ * One profile as carried inside the sticky-comment state: the GitHub
+ * scenario key fields used by the merge machinery plus the renderer's full
+ * job summary (v6.6.1 shape — edges, assertions, telemetry, metadata).
  * @typedef {{
  *   timestamp: string
  *   github: GitHubScenario
- *   assertions: AssertionSummary[]
- *   egress_peers: EgressPeer[]
- *   telemetry: NetworkTelemetry
- *   report_link: string
+ *   job: JobSummary
  * }} NormalizedProfile
  */
 
@@ -65,18 +60,20 @@ export const COMMENT_MARKER = "garnet-runtime-visibility"
 
 /**
  * @typedef {{
- *   version: 1
- *   latest_run: WorkflowRun
- *   profiles: NormalizedProfile[]
- * }} LegacyCommentState
- */
-
-/**
- * @typedef {{
- *   version: 2
+ *   version: 3
  *   workflow_runs: Record<string, WorkflowRun>
  *   profiles: NormalizedProfile[]
  * }} CommentState
+ */
+
+/**
+ * Rendering knobs threaded from the action's inputs (all optional, additive).
+ * `firstRun` drives the explainer's open state: true through the PR's
+ * first-commit lifecycle, false on every update after.
+ * @typedef {{
+ *   renderedAt?: string | Date
+ *   firstRun?: boolean
+ * }} RenderOptions
  */
 
 const DEFAULT_JSON_PROFILE_FILE = "/var/log/jibril.profile.json"
@@ -84,136 +81,157 @@ const DEFAULT_APP_BASE_URL = "https://app.garnet.ai"
 const UTM_SOURCE = "github"
 const UTM_MEDIUM = "pr_comment"
 
-const PROFILE_RESULT_SCHEMA = z
-  .unknown()
-  .transform((value) => normalizeResult(value))
-
-const PROC_TREE_SCHEMA = z
-  .looseObject({
-    ancestry: z.array(z.string()),
-  })
-  .transform((procTree) => ({
-    ancestry: procTree.ancestry.filter((entry) => entry.length > 0),
-  }))
-
-const ASSERTION_SCHEMA = z.looseObject({
-  id: z.string(),
-  result: PROFILE_RESULT_SCHEMA,
-})
-
-const PEER_SCHEMA = z
-  .looseObject({
-    result: PROFILE_RESULT_SCHEMA,
-    remote_names: z.array(z.string()),
-    proc_trees: z.array(PROC_TREE_SCHEMA),
-  })
-  .transform((peer) => ({
-    remote_names: peer.remote_names.filter((name) => name.length > 0),
-    proc_trees: peer.proc_trees,
-    result: peer.result,
-  }))
-
 const GITHUB_SCENARIO_SCHEMA = z.object({
-  workflow: z.string(),
-  repository: z.string(),
-  ref: z.string(),
-  sha: z.string(),
-  actor: z.string(),
-  run_id: z.string(),
-  job: z.string(),
+    workflow: z.string(),
+    repository: z.string(),
+    ref: z.string(),
+    sha: z.string(),
+    actor: z.string(),
+    run_id: z.string(),
+    job: z.string(),
 })
 
-const PROFILE_NETWORK_SCHEMA = z
-  .object({
-    egress: z
-      .object({
-        peers: z.array(PEER_SCHEMA).optional(),
-      })
-      .optional(),
-  })
-  .optional()
+const REVIEW_EDGE_SCHEMA = z.object({
+    flow_id: z.number(),
+    tree_index: z.number(),
+    remote_address: z.string(),
+    remote_names: z.array(z.string()),
+    remote_ports: z.array(z.string()),
+    protocol: z.string(),
+    result: z.string(),
+    detections: z.array(z.string()),
+    lineage_recorded: z.boolean(),
+    pid: z.string(),
+    process: z.string(),
+    ancestry: z.array(z.string()),
+    github_step: z.string(),
+    // Kept for the ran-from provenance note only — the full path never
+    // renders; historical states without it default to empty.
+    executable: z.string().default(""),
+})
 
-const PROFILE_NETWORK_TELEMETRY_SCHEMA = z
-  .object({
-    network: z
-      .object({
-        egress: z
-          .object({
-            total_domains: z.number().optional(),
-            total_connections: z.number().optional(),
-          })
-          .optional(),
-      })
-      .optional(),
-  })
-  .optional()
+const ASSERTION_EVIDENCE_SCHEMA = z.object({
+    timestamp: z.string(),
+    event: z.string(),
+    remote_peer: z.string(),
+    protocol: z.string(),
+    ports: z.string(),
+    result: z.string(),
+})
+
+const JOB_ASSERTION_SCHEMA = z.object({
+    class_id: z.string(),
+    id: z.string(),
+    description: z.string(),
+    result: z.string(),
+    evidence: z.array(ASSERTION_EVIDENCE_SCHEMA),
+})
+
+const JOB_SUMMARY_SCHEMA = z.object({
+    name: z.string(),
+    workflow: z.string(),
+    repository: z.string(),
+    sha: z.string(),
+    run_id: z.string(),
+    run_url: z.string(),
+    profile_id: z.string(),
+    uuid: z.string(),
+    timestamp: z.string(),
+    ref: z.string(),
+    pr_url: z.string().default(""),
+    actor: z.string(),
+    job_index: z.string(),
+    flow_count: z.number(),
+    telemetry: z.object({
+        total_domains: z.number().nullable(),
+        total_connections: z.number().nullable(),
+    }),
+    assertions: z.array(JOB_ASSERTION_SCHEMA),
+    edges: z.array(REVIEW_EDGE_SCHEMA),
+    counts: z.object({
+        associations: z.number(),
+        processes: z.number(),
+        destinations: z.number(),
+        primary_names: z.number(),
+        domains: z.number(),
+        flows: z.number(),
+    }),
+})
 
 const NORMALIZED_PROFILE_SCHEMA = z.object({
-  timestamp: z.string(),
-  github: GITHUB_SCENARIO_SCHEMA,
-  assertions: z.array(ASSERTION_SCHEMA),
-  egress_peers: z.array(PEER_SCHEMA),
-  telemetry: z.object({
-    total_domains: z.number(),
-    total_connections: z.number(),
-  }),
-  report_link: z.string(),
-})
-
-const LEGACY_COMMENT_STATE_SCHEMA = z.object({
-  version: z.literal(1),
-  latest_run: z.object({
-    run_id: z.string(),
-    run_attempt: z.number(),
-  }),
-  profiles: z.array(NORMALIZED_PROFILE_SCHEMA),
+    timestamp: z.string(),
+    github: GITHUB_SCENARIO_SCHEMA,
+    job: JOB_SUMMARY_SCHEMA,
 })
 
 const COMMENT_STATE_SCHEMA = z.object({
-  version: z.literal(2),
-  workflow_runs: z.record(
-    z.string(),
-    z.object({
-      run_id: z.string(),
-      run_attempt: z.number(),
-    }),
-  ),
-  profiles: z.array(NORMALIZED_PROFILE_SCHEMA),
+    version: z.literal(3),
+    workflow_runs: z.record(
+        z.string(),
+        z.object({
+            run_id: z.string(),
+            run_attempt: z.number(),
+        }),
+    ),
+    profiles: z.array(NORMALIZED_PROFILE_SCHEMA),
 })
 
-const PROFILE_JSON_SCHEMA = z
-  .looseObject({
+// Pre-v3 comment states (versions 1 and 2) carried a reduced profile shape
+// (egress peers without ports/protocol/detections/steps). They are upgraded
+// on read so an in-flight PR keeps its sticky comment across the renderer
+// upgrade; missing fields default to empty.
+const LEGACY_PROC_TREE_SCHEMA = z.looseObject({
+    ancestry: z.array(z.string()),
+})
+
+const LEGACY_PEER_SCHEMA = z.looseObject({
+    remote_names: z.array(z.string()),
+    remote_address: z.string().optional(),
+    proc_trees: z.array(LEGACY_PROC_TREE_SCHEMA),
+    result: z.unknown(),
+})
+
+const LEGACY_PROFILE_SCHEMA = z.looseObject({
     timestamp: z.string(),
-    scenarios: z.object({
-      github: GITHUB_SCENARIO_SCHEMA,
+    github: GITHUB_SCENARIO_SCHEMA,
+    egress_peers: z.array(LEGACY_PEER_SCHEMA),
+    telemetry: z.object({
+        total_domains: z.number(),
+        total_connections: z.number(),
     }),
-    assertions: z.array(ASSERTION_SCHEMA),
-    network: PROFILE_NETWORK_SCHEMA,
-    telemetry: PROFILE_NETWORK_TELEMETRY_SCHEMA,
-  })
-  .transform((profile) => ({
-    timestamp: profile.timestamp,
-    github: profile.scenarios.github,
-    assertions: profile.assertions,
-    egress_peers: getProfileNetworkPeers(profile),
-    telemetry: getProfileNetworkTelemetry(profile),
-    report_link: buildReportLink({
-      repository: profile.scenarios.github.repository,
-      run_id: profile.scenarios.github.run_id,
-      job: profile.scenarios.github.job,
+})
+
+const LEGACY_V1_STATE_SCHEMA = z.object({
+    version: z.literal(1),
+    latest_run: z.object({
+        run_id: z.string(),
+        run_attempt: z.number(),
     }),
-  }))
+    profiles: z.array(LEGACY_PROFILE_SCHEMA),
+})
+
+const LEGACY_V2_STATE_SCHEMA = z.object({
+    version: z.literal(2),
+    workflow_runs: z.record(
+        z.string(),
+        z.object({
+            run_id: z.string(),
+            run_attempt: z.number(),
+        }),
+    ),
+    profiles: z.array(LEGACY_PROFILE_SCHEMA),
+})
 
 /**
  * @returns {string}
  */
 export function getDefaultJsonProfileFile() {
-  const configuredFile = process.env.JIBRIL_JSONPROFILER_FILE
-  if (typeof configuredFile === "string" && configuredFile !== "") {
-    return configuredFile
-  }
+    const configuredFile = process.env.JIBRIL_JSONPROFILER_FILE
+    if (typeof configuredFile === "string" && configuredFile !== "") {
+        return configuredFile
+    }
 
-  return DEFAULT_JSON_PROFILE_FILE
+    return DEFAULT_JSON_PROFILE_FILE
 }
 
 /**
@@ -221,17 +239,25 @@ export function getDefaultJsonProfileFile() {
  * @returns {NormalizedProfile}
  */
 export function parseProfileJson(content) {
-  const parsedContent = JSON.parse(content)
-  const result = PROFILE_JSON_SCHEMA.safeParse(parsedContent)
-  if (result.success) {
-    return result.data
-  }
+    const parsedContent = JSON.parse(content)
+    const job = summarizeProfile(parsedContent)
+    if (job === null) {
+        throw new Error("Invalid profile JSON: not a profile object")
+    }
 
-  const issues = result.error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "<root>"
-    return `${path}: ${issue.message}`
-  })
-  throw new Error(`Invalid profile JSON: ${issues.join("; ")}`)
+    return {
+        timestamp: job.timestamp,
+        github: {
+            workflow: job.workflow,
+            repository: job.repository,
+            ref: job.ref,
+            sha: job.sha,
+            actor: job.actor,
+            run_id: job.run_id,
+            job: job.name,
+        },
+        job,
+    }
 }
 
 /**
@@ -241,79 +267,75 @@ export function parseProfileJson(content) {
  * @returns {{ kind: "stale" } | { kind: "updated", state: CommentState }}
  */
 export function mergeCommentState(existingState, incomingProfile, runAttempt) {
-  const incomingRunId = incomingProfile.github.run_id
-  const incomingRunAttempt = Number.isSafeInteger(runAttempt) ? runAttempt : 1
-  const workflowKey = getWorkflowKey(incomingProfile)
+    const incomingRunID = incomingProfile.github.run_id
+    const incomingRunAttempt = Number.isSafeInteger(runAttempt) ? runAttempt : 1
+    const workflowKey = getWorkflowKey(incomingProfile)
 
-  if (incomingRunId === "") {
-    throw new Error("profile JSON is missing the GitHub run id")
-  }
-
-  if (existingState === null) {
-    return {
-      kind: "updated",
-      state: {
-        version: 2,
-        workflow_runs: {
-          [workflowKey]: {
-            run_id: incomingRunId,
-            run_attempt: incomingRunAttempt,
-          },
-        },
-        profiles: [incomingProfile],
-      },
+    if (incomingRunID === "") {
+        throw new Error("profile JSON is missing the GitHub run id")
     }
-  }
 
-  const latestRun = existingState.workflow_runs[workflowKey] ?? null
-  const comparison =
-    latestRun === null
-      ? -1
-      : compareRuns(latestRun, {
-          run_id: incomingRunId,
-          run_attempt: incomingRunAttempt,
-        })
-
-  if (comparison > 0) {
-    return { kind: "stale" }
-  }
-
-  if (comparison < 0) {
-    return {
-      kind: "updated",
-      state: {
-        version: 2,
-        workflow_runs: {
-          ...existingState.workflow_runs,
-          [workflowKey]: {
-            run_id: incomingRunId,
-            run_attempt: incomingRunAttempt,
-          },
-        },
-        profiles: [
-          ...existingState.profiles.filter(
-            (profile) => getWorkflowKey(profile) !== workflowKey,
-          ),
-          incomingProfile,
-        ].sort(compareProfiles),
-      },
+    if (existingState === null) {
+        return {
+            kind: "updated",
+            state: {
+                version: 3,
+                workflow_runs: {
+                    [workflowKey]: {
+                        run_id: incomingRunID,
+                        run_attempt: incomingRunAttempt,
+                    },
+                },
+                profiles: [incomingProfile],
+            },
+        }
     }
-  }
 
-  const profiles = existingState.profiles.filter(
-    (profile) => getProfileKey(profile) !== getProfileKey(incomingProfile),
-  )
-  profiles.push(incomingProfile)
-  profiles.sort(compareProfiles)
+    const latestRun = existingState.workflow_runs[workflowKey] ?? null
+    const comparison =
+        latestRun === null
+            ? -1
+            : compareRuns(latestRun, {
+                  run_id: incomingRunID,
+                  run_attempt: incomingRunAttempt,
+              })
 
-  return {
-    kind: "updated",
-    state: {
-      version: 2,
-      workflow_runs: existingState.workflow_runs,
-      profiles,
-    },
-  }
+    if (comparison > 0) {
+        return { kind: "stale" }
+    }
+
+    if (comparison < 0) {
+        return {
+            kind: "updated",
+            state: {
+                version: 3,
+                workflow_runs: {
+                    ...existingState.workflow_runs,
+                    [workflowKey]: {
+                        run_id: incomingRunID,
+                        run_attempt: incomingRunAttempt,
+                    },
+                },
+                profiles: [
+                    ...existingState.profiles.filter(profile => getWorkflowKey(profile) !== workflowKey),
+                    incomingProfile,
+                ].sort(compareProfiles),
+            },
+        }
+    }
+
+    const profiles = existingState.profiles.filter(profile => getProfileKey(profile) !== getProfileKey(incomingProfile))
+    profiles.push(incomingProfile)
+    profiles.sort(compareProfiles)
+
+    return {
+        kind: "updated",
+        state: {
+            version: 3,
+            workflow_runs: existingState.workflow_runs,
+            profiles,
+        },
+    }
 }
 
 /**
@@ -321,74 +343,121 @@ export function mergeCommentState(existingState, incomingProfile, runAttempt) {
  * @returns {CommentState | null}
  */
 export function mergeCommentStates(states) {
-  if (states.length === 0) {
-    return null
-  }
-
-  /** @type {Record<string, WorkflowRun>} */
-  const workflowRuns = {}
-
-  for (const state of states) {
-    for (const [workflowKey, workflowRun] of Object.entries(
-      state.workflow_runs,
-    )) {
-      const existingRun = workflowRuns[workflowKey] ?? null
-      if (existingRun === null || compareRuns(existingRun, workflowRun) < 0) {
-        workflowRuns[workflowKey] = workflowRun
-      }
+    if (states.length === 0) {
+        return null
     }
-  }
 
-  /** @type {Map<string, NormalizedProfile>} */
-  const profiles = new Map()
+    /** @type {Record<string, WorkflowRun>} */
+    const workflowRuns = {}
 
-  for (const state of states) {
-    for (const profile of state.profiles) {
-      const workflowKey = getWorkflowKey(profile)
-      const workflowRun = state.workflow_runs[workflowKey] ?? null
-      const latestRun = workflowRuns[workflowKey] ?? null
-      if (
-        workflowRun === null ||
-        latestRun === null ||
-        compareRuns(workflowRun, latestRun) !== 0
-      ) {
-        continue
-      }
-
-      profiles.set(getProfileKey(profile), profile)
+    for (const state of states) {
+        for (const [workflowKey, workflowRun] of Object.entries(state.workflow_runs)) {
+            const existingRun = workflowRuns[workflowKey] ?? null
+            if (existingRun === null || compareRuns(existingRun, workflowRun) < 0) {
+                workflowRuns[workflowKey] = workflowRun
+            }
+        }
     }
-  }
 
-  return {
-    version: 2,
-    workflow_runs: workflowRuns,
-    profiles: [...profiles.values()].sort(compareProfiles),
-  }
+    /** @type {Map<string, NormalizedProfile>} */
+    const profiles = new Map()
+
+    for (const state of states) {
+        for (const profile of state.profiles) {
+            const workflowKey = getWorkflowKey(profile)
+            const workflowRun = state.workflow_runs[workflowKey] ?? null
+            const latestRun = workflowRuns[workflowKey] ?? null
+            if (workflowRun === null || latestRun === null || compareRuns(workflowRun, latestRun) !== 0) {
+                continue
+            }
+
+            profiles.set(getProfileKey(profile), profile)
+        }
+    }
+
+    return {
+        version: 3,
+        workflow_runs: workflowRuns,
+        profiles: [...profiles.values()].sort(compareProfiles),
+    }
 }
 
 /**
+ * Render the Garnet Runtime Review PR comment body. The runtime-review
+ * marker is the FIRST line (canonical sticky marker, A8), followed by the
+ * action's own state markers, then the rendered review.
  * @param {CommentState} state
+ * @param {RenderOptions} [options]
  * @returns {string}
  */
-export function renderCommentBody(state) {
-  const metadata = encodeCommentState(state)
-  const profiles = [...state.profiles].sort(compareProfiles)
-  const headline = renderHeadline(profiles)
-  const summaryTable = renderSummaryTable(profiles)
-  const sections = profiles
-    .map((profile) => renderProfileSection(profile))
-    .join("\n\n")
+export function renderCommentBody(state, options = {}) {
+    const metadata = encodeCommentStateWithinBudget(state)
+    const profiles = [...state.profiles].sort(compareProfiles)
+    const commitSha = getCommentCommitSha(profiles)
+    const review = buildProfileRunReview(profiles)
+    const markerOverhead = Buffer.byteLength(
+        [`<!-- ${ACTION_COMMENT_MARKER} -->`, `<!-- ${COMMIT_MARKER_PREFIX}${commitSha} -->`, `<!-- ${COMMENT_STATE_MARKER_PREFIX}${metadata} -->`, ""].join("\n"),
+        "utf8",
+    )
+    const reviewBody = renderRunReview(review, {
+        explainerOpen: options.firstRun === true,
+        budget: Math.min(SIZE_BUDGET, COMMENT_HARD_LIMIT - markerOverhead),
+    })
 
-  return [
-    `<!-- ${COMMENT_MARKER}:${metadata} -->`,
-    "## Garnet Runtime Report",
-    "",
-    headline,
-    "",
-    summaryTable,
-    "",
-    sections,
-  ].join("\n")
+    // v6.2 marker block: canonical marker, self marker, then the commit
+    // marker `<!-- garnet:commit {full sha} -->` (all emitted by the
+    // renderer), followed by the action's own state markers.
+    const commitMarker = commitSha !== "" ? `<!-- garnet:commit ${commitSha} -->\n` : ""
+    const markerPrefix = `${RUNTIME_REVIEW_MARKER}\n${COMMENT_MARKER}\n${commitMarker}`
+    if (!reviewBody.startsWith(markerPrefix)) {
+        throw new Error("rendered review body is missing the runtime-review markers")
+    }
+
+    return [
+        RUNTIME_REVIEW_MARKER,
+        COMMENT_MARKER,
+        ...(commitSha !== "" ? [`<!-- garnet:commit ${commitSha} -->`] : []),
+        `<!-- ${ACTION_COMMENT_MARKER} -->`,
+        `<!-- ${COMMIT_MARKER_PREFIX}${commitSha} -->`,
+        `<!-- ${COMMENT_STATE_MARKER_PREFIX}${metadata} -->`,
+        reviewBody.slice(markerPrefix.length),
+    ].join("\n")
+}
+
+/**
+ * Build the run review object from normalized profiles (one per job).
+ * Shared by the PR comment and the Step Summary so both surfaces render
+ * from the same review.
+ * @param {NormalizedProfile[]} profiles
+ * @returns {RunReview}
+ */
+export function buildProfileRunReview(profiles) {
+    const sha = getCommentCommitSha(profiles)
+    const repository = getCommentRepository(profiles)
+    const commitUrl = repository !== "" && sha !== "" ? `https://github.com/${repository}/commit/${sha}` : ""
+    const appUrl = resolveAppBaseURL()
+
+    return buildRunReview({
+        repo: repository,
+        sha,
+        commitUrl,
+        appUrl,
+        jobs: profiles.map(profile => profile.job),
+    })
+}
+
+/**
+ * @param {NormalizedProfile[]} profiles
+ * @returns {string}
+ */
+function getCommentRepository(profiles) {
+    for (const profile of profiles) {
+        if (profile.github.repository !== "") {
+            return profile.github.repository
+        }
+    }
+
+    return ""
 }
 
 /**
@@ -396,308 +465,106 @@ export function renderCommentBody(state) {
  * @returns {CommentState | null}
  */
 export function parseCommentState(body) {
-  const marker = `<!-- ${COMMENT_MARKER}:`
-  const start = body.indexOf(marker)
-  if (start === -1) {
-    return null
-  }
-
-  const end = body.indexOf("-->", start)
-  if (end === -1) {
-    return null
-  }
-
-  const encoded = body.slice(start + marker.length, end).trim()
-  try {
-    const json = Buffer.from(encoded, "base64url").toString("utf8")
-    const parsed = JSON.parse(json)
-    const result = COMMENT_STATE_SCHEMA.safeParse(parsed)
-    if (result.success) {
-      return result.data
+    const encoded =
+        parseCommentMarkerValue(body, COMMENT_STATE_MARKER_PREFIX) ??
+        parseCommentMarkerValue(body, `${LEGACY_COMMENT_STATE_MARKER}:`)
+    if (encoded === null) {
+        return null
     }
 
-    const legacyResult = LEGACY_COMMENT_STATE_SCHEMA.safeParse(parsed)
-    return legacyResult.success
-      ? upgradeLegacyCommentState(legacyResult.data)
-      : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * @param {NormalizedProfile[]} profiles
- * @returns {string}
- */
-function renderHeadline(profiles) {
-  const failedJobs = profiles.filter(
-    (profile) => getAssertionState(profile) === "failed",
-  ).length
-  const passedJobs = profiles.length - failedJobs
-  const workflowCount = new Set(
-    profiles.map((profile) => getWorkflowKey(profile)),
-  ).size
-
-  if (failedJobs > 0) {
-    return `🔴 ${failedJobs} job${failedJobs === 1 ? "" : "s"} failed assertions · ${passedJobs} passed across ${workflowCount} workflow${workflowCount === 1 ? "" : "s"}`
-  }
-
-  return `✅ ${passedJobs} job${passedJobs === 1 ? "" : "s"} passed assertions across ${workflowCount} workflow${workflowCount === 1 ? "" : "s"}`
-}
-
-/**
- * @param {NormalizedProfile[]} profiles
- * @returns {string}
- */
-function renderSummaryTable(profiles) {
-  const rows = profiles.map((profile) => {
-    const workflowLabel = escapeMarkdown(
-      getDisplayValue(profile.github.workflow, "unknown"),
-    )
-    const runLabel =
-      profile.github.run_id !== ""
-        ? formatRunMarkdownLink(
-            profile.github.repository,
-            profile.github.run_id,
-            `#${profile.github.run_id}`,
-          )
-        : "-"
-    const jobLabel = escapeMarkdown(
-      getDisplayValue(profile.github.job, "unknown"),
-    )
-    const assertionLabel = escapeMarkdown(getAssertionBadge(profile))
-    const linkLabel =
-      profile.report_link !== ""
-        ? `[View ↗](${escapeMarkdownLink(profile.report_link)})`
-        : "-"
-
-    return `| ${workflowLabel} | ${runLabel} | ${jobLabel} | ${assertionLabel} | ${linkLabel} |`
-  })
-
-  return [
-    "| Workflow | Run | Job | Assertions | Profile |",
-    "| --- | --- | --- | --- | --- |",
-    ...rows,
-  ].join("\n")
-}
-
-/**
- * @param {NormalizedProfile} profile
- * @returns {string}
- */
-function renderProfileSection(profile) {
-  const title = escapeHtml(
-    formatWorkflowJob(profile.github.workflow, profile.github.job),
-  )
-  const assertionBadge = escapeHtml(getAssertionBadge(profile))
-  const workloadTable = renderKeyValueTable([
-    ["Workflow", profile.github.workflow],
-    ["Repository", profile.github.repository],
-    ["Branch", profile.github.ref],
-    ["Commit", profile.github.sha],
-    ["Triggered by", profile.github.actor],
-    [
-      "Run ID / Job",
-      formatRunJob(
-        profile.github.repository,
-        profile.github.run_id,
-        profile.github.job,
-      ),
-    ],
-  ])
-  const networkSection = renderNetworkSection(profile)
-  const assertionSection = renderAssertionSection(profile)
-  const footer = renderProfileFooter(profile)
-
-  return [
-    `<details>`,
-    `<summary><strong>${title}</strong> · ${assertionBadge}</summary>`,
-    "",
-    "#### Workload Summary",
-    "",
-    workloadTable,
-    "",
-    networkSection,
-    "",
-    assertionSection,
-    "",
-    footer,
-    "</details>",
-  ].join("\n")
-}
-
-/**
- * @param {NormalizedProfile} profile
- * @returns {string}
- */
-function renderNetworkSection(profile) {
-  if (!hasNetworkData(profile)) {
-    return [
-      "#### Network Egress Summary",
-      "",
-      "Duplicate egress destinations including their process tree are omitted.",
-      "",
-      "No network information available.",
-    ].join("\n")
-  }
-
-  const rows = []
-  const seen = new Set()
-  let skippedRemoteNames = 0
-  let totalRemoteNames = 0
-
-  for (const peer of profile.egress_peers) {
-    for (const remoteName of peer.remote_names) {
-      totalRemoteNames += 1
-      if (peer.result !== "fail") {
-        if (seen.has(remoteName)) {
-          skippedRemoteNames += 1
-          continue
+    try {
+        const json = Buffer.from(encoded, "base64url").toString("utf8")
+        const parsed = JSON.parse(json)
+        const result = COMMENT_STATE_SCHEMA.safeParse(parsed)
+        if (result.success) {
+            return result.data
         }
-        seen.add(remoteName)
-      }
 
-      rows.push([
-        `\`${escapeMarkdown(remoteName)}\``,
-        renderProcessTrees(peer.proc_trees),
-        getResultIcon(peer.result),
-      ])
+        const legacyV2 = LEGACY_V2_STATE_SCHEMA.safeParse(parsed)
+        if (legacyV2.success) {
+            return {
+                version: 3,
+                workflow_runs: legacyV2.data.workflow_runs,
+                profiles: legacyV2.data.profiles.map(upgradeLegacyProfile).sort(compareProfiles),
+            }
+        }
+
+        const legacyV1 = LEGACY_V1_STATE_SCHEMA.safeParse(parsed)
+        if (legacyV1.success) {
+            const profiles = legacyV1.data.profiles.map(upgradeLegacyProfile).sort(compareProfiles)
+            /** @type {Record<string, WorkflowRun>} */
+            const workflowRuns = {}
+            for (const profile of profiles) {
+                workflowRuns[getWorkflowKey(profile)] = legacyV1.data.latest_run
+            }
+            return { version: 3, workflow_runs: workflowRuns, profiles }
+        }
+
+        return null
+    } catch {
+        return null
     }
-  }
-
-  const egressTable =
-    rows.length > 0
-      ? renderTable(["Destination", "Process Tree", "Status"], rows)
-      : "No egress peers information available."
-
-  /** @type {[string, string][]} */
-  const telemetryRows = [
-    ["Total egress unique domain(s)", String(profile.telemetry.total_domains)],
-    ["Total egress destination(s)", String(totalRemoteNames)],
-    ["Total egress omitted destination(s)", String(skippedRemoteNames)],
-    ["Total egress connection(s)", String(profile.telemetry.total_connections)],
-    ["Total egress flow(s)", String(profile.egress_peers.length)],
-  ]
-
-  return [
-    "#### Network Egress Summary",
-    "",
-    "Duplicate egress destinations including their process tree are omitted.",
-    "",
-    egressTable,
-    "",
-    "##### Network Telemetry Summary",
-    "",
-    renderKeyValueTable(telemetryRows),
-  ].join("\n")
 }
 
 /**
- * @param {NormalizedProfile} profile
- * @returns {string}
+ * A pre-v3 state profile carried egress peers without ports, protocol,
+ * detections, PIDs, or step attribution; the upgrade fills those with
+ * empty defaults so the review still renders every recorded chain.
+ * @param {z.infer<typeof LEGACY_PROFILE_SCHEMA>} profile
+ * @returns {NormalizedProfile}
  */
-function renderAssertionSection(profile) {
-  if (profile.assertions.length === 0) {
-    return ["#### Assertions", "", "No assertions information available."].join(
-      "\n",
-    )
-  }
-
-  const rows = profile.assertions.map((assertion) => [
-    escapeMarkdown(assertion.id),
-    escapeMarkdown(getResultIconText(assertion.result)),
-  ])
-
-  return ["#### Assertions", "", renderTable(["Check", "Result"], rows)].join(
-    "\n",
-  )
-}
-
-/**
- * @param {NormalizedProfile} profile
- * @returns {string}
- */
-function renderProfileFooter(profile) {
-  /** @type {string[]} */
-  const footerParts = []
-  footerParts.push(
-    `${profile.telemetry.total_domains} unique domains · ${profile.telemetry.total_connections} connections`,
-  )
-  if (profile.github.run_id.length > 0 || profile.github.job.length > 0) {
-    footerParts.push(
-      `Workflow ${escapeHtml(getDisplayValue(profile.github.workflow, "-"))} - Run #${escapeHtml(getDisplayValue(profile.github.run_id, "-"))} - Job ${escapeHtml(getDisplayValue(profile.github.job, "-"))}`,
-    )
-  }
-  if (profile.timestamp.length > 0) {
-    footerParts.push(`timestamp ${escapeHtml(profile.timestamp)}`)
-  }
-
-  const header = footerParts.join("  -  ")
-  const viewLink = buildProfileFooterLink(profile.report_link)
-
-  return `<div align="right"><sub>${header}</sub><br><b>Powered by Garnet</b>${viewLink}</div>`
-}
-
-/**
- * @param {ProcTree[]} procTrees
- * @returns {string}
- */
-function renderProcessTrees(procTrees) {
-  const rendered = procTrees
-    .map((procTree) => {
-      if (procTree.ancestry.length === 0) {
-        return ""
-      }
-
-      const [rootProcess, ...remainingAncestry] = procTree.ancestry
-      if (rootProcess === undefined || rootProcess === "") {
-        return ""
-      }
-
-      const items = []
-      items.push(`\`${escapeMarkdown(rootProcess)}\``)
-
-      let start = 1
-      if (procTree.ancestry.length > 4) {
-        start = procTree.ancestry.length - 3
-        items.push("`...`")
-      }
-
-      for (const processName of remainingAncestry.slice(start - 1)) {
-        items.push(`\`${escapeMarkdown(processName)}\``)
-      }
-
-      return items.join(" → ")
+function upgradeLegacyProfile(profile) {
+    /** @type {ReviewEdge[]} */
+    const edges = []
+    profile.egress_peers.forEach((peer, peerIndex) => {
+        const trees = peer.proc_trees.length > 0 ? peer.proc_trees : [{ ancestry: [] }]
+        trees.forEach((tree, treeIndex) => {
+            const ancestry = tree.ancestry.filter(entry => entry !== "")
+            edges.push({
+                flow_id: peerIndex,
+                tree_index: treeIndex,
+                remote_address: peer.remote_address ?? "",
+                remote_names: peer.remote_names.filter(name => name !== ""),
+                remote_ports: [],
+                protocol: "",
+                result: typeof peer.result === "string" ? peer.result : "",
+                detections: [],
+                lineage_recorded: ancestry.length > 0,
+                pid: "",
+                process: ancestry[ancestry.length - 1] ?? "",
+                ancestry,
+                github_step: "",
+                executable: "",
+            })
+        })
     })
-    .filter((value) => value.length > 0)
 
-  return rendered.length > 0 ? rendered.join("<br>") : "-"
-}
+    /** @type {JobSummary} */
+    const job = {
+        name: profile.github.job,
+        workflow: profile.github.workflow,
+        repository: profile.github.repository,
+        sha: profile.github.sha,
+        run_id: profile.github.run_id,
+        run_url: buildGitHubRunLink(profile.github.repository, profile.github.run_id),
+        profile_id: "",
+        uuid: "",
+        timestamp: profile.timestamp,
+        ref: profile.github.ref,
+        pr_url: pullRequestURL(profile.github),
+        actor: profile.github.actor,
+        job_index: "",
+        flow_count: profile.egress_peers.length,
+        telemetry: {
+            total_domains: profile.telemetry.total_domains,
+            total_connections: profile.telemetry.total_connections,
+        },
+        assertions: [],
+        edges,
+        counts: edgeCounts(edges, profile.egress_peers.length),
+    }
 
-/**
- * @param {string[]} headers
- * @param {string[][]} rows
- * @returns {string}
- */
-function renderTable(headers, rows) {
-  const headerRow = `| ${headers.map((header) => escapeMarkdown(header)).join(" | ")} |`
-  const separatorRow = `| ${headers.map(() => "---").join(" | ")} |`
-  const bodyRows = rows.map((row) => `| ${row.join(" | ")} |`)
-  return [headerRow, separatorRow, ...bodyRows].join("\n")
-}
-
-/**
- * @param {[string, string][]} rows
- * @returns {string}
- */
-function renderKeyValueTable(rows) {
-  return renderTable(
-    ["Field", "Value"],
-    rows.map(([key, value]) => [
-      escapeMarkdown(key),
-      escapeMarkdown(getDisplayValue(value, "-")),
-    ]),
-  )
+    return { timestamp: profile.timestamp, github: profile.github, job }
 }
 
 /**
@@ -705,24 +572,98 @@ function renderKeyValueTable(rows) {
  * @returns {string}
  */
 function encodeCommentState(state) {
-  return Buffer.from(JSON.stringify(state), "utf8").toString("base64url")
+    return Buffer.from(JSON.stringify(state), "utf8").toString("base64url")
+}
+
+// The encoded state rides inside the comment, so it shares the comment's
+// hard limit with the rendered review. When the full state cannot leave the
+// review at least the contract's minimal fallback, assertion evidence rows
+// are dropped from the carried state (assertion results are kept; the
+// Execution Profile remains the untruncated record).
+const STATE_BYTE_BUDGET = COMMENT_HARD_LIMIT - 8192
+
+/**
+ * @param {CommentState} state
+ * @returns {string}
+ */
+function encodeCommentStateWithinBudget(state) {
+    const encoded = encodeCommentState(state)
+    if (encoded.length <= STATE_BYTE_BUDGET) {
+        return encoded
+    }
+
+    /** @type {CommentState} */
+    const slimmed = {
+        version: 3,
+        workflow_runs: state.workflow_runs,
+        profiles: state.profiles.map(profile => ({
+            ...profile,
+            job: {
+                ...profile.job,
+                assertions: profile.job.assertions.map(assertion => ({ ...assertion, evidence: [] })),
+            },
+        })),
+    }
+
+    return encodeCommentState(slimmed)
 }
 
 /**
- * @param {{ repository: string, run_id: string, job: string }} values
+ * @param {string} body
+ * @param {string} markerPrefix
+ * @returns {string | null}
+ */
+function parseCommentMarkerValue(body, markerPrefix) {
+    const marker = `<!-- ${markerPrefix}`
+    const start = body.indexOf(marker)
+    if (start === -1) {
+        return null
+    }
+
+    const end = body.indexOf("-->", start)
+    if (end === -1) {
+        return null
+    }
+
+    return body.slice(start + marker.length, end).trim()
+}
+
+/**
+ * @param {NormalizedProfile[]} profiles
  * @returns {string}
  */
-function buildReportLink(values) {
-  const baseURL = resolveAppBaseUrl()
-  if (values.run_id === "") {
-    return utmTrackedURL(baseURL)
-  }
+function getCommentCommitSha(profiles) {
+    for (const profile of profiles) {
+        if (profile.github.sha !== "") {
+            return profile.github.sha
+        }
+    }
 
-  // TODO: Switch back to the full repository/job route once the dashboard
-  // supports /dashboard/runs/{org}/{repo}/{runID}/{job}.
-  return utmTrackedURL(
-    `${baseURL}/dashboard/runs/${encodeURIComponent(values.run_id)}`,
-  )
+    return ""
+}
+
+/**
+ * @typedef {Object} ReportLinkInput
+ * @property {string} repository
+ * @property {string} run_id
+ * @property {string} job
+ */
+
+/**
+ * @param {ReportLinkInput} values
+ * @returns {string}
+ */
+export function buildReportLink(values) {
+    const baseURL = resolveAppBaseURL()
+    if (values.run_id === "") {
+        return utmTrackedURL(baseURL)
+    }
+
+    // The tokenless PUBLIC report route (v6.1 §1.1) — never the authed
+    // dashboard, which would wall cold PR traffic behind a login. Run-level:
+    // no `?job=` selector (per-job `?job=` permalinks are the control-plane
+    // GitHub App comment's job — ENG-1355).
+    return utmTrackedURL(`${baseURL}/public/runs/${encodeURIComponent(values.run_id)}`)
 }
 
 /**
@@ -730,72 +671,68 @@ function buildReportLink(values) {
  * @returns {string}
  */
 function utmTrackedURL(rawURL) {
-  try {
-    const url = new URL(rawURL)
-    url.searchParams.set("utm_source", UTM_SOURCE)
-    url.searchParams.set("utm_medium", UTM_MEDIUM)
-    return url.toString()
-  } catch {
-    return rawURL
-  }
+    try {
+        const url = new URL(rawURL)
+        url.searchParams.set("utm_source", UTM_SOURCE)
+        url.searchParams.set("utm_medium", UTM_MEDIUM)
+        return url.toString()
+    } catch {
+        return rawURL
+    }
 }
 
 /**
  * @param {string} repository
- * @param {string} runId
+ * @param {string} runID
  * @returns {string}
  */
-function buildGitHubRunLink(repository, runId) {
-  const repositoryPath = repository
-    .split("/")
-    .filter((part) => part !== "")
-    .map((part) => encodeURIComponent(part))
-    .join("/")
+function buildGitHubRunLink(repository, runID) {
+    const repositoryPath = repository
+        .split("/")
+        .filter(part => part !== "")
+        .map(part => encodeURIComponent(part))
+        .join("/")
 
-  if (repositoryPath === "" || !repositoryPath.includes("/") || runId === "") {
+    if (repositoryPath === "" || !repositoryPath.includes("/") || runID === "") {
+        return ""
+    }
+
+    return `https://github.com/${repositoryPath}/actions/runs/${encodeURIComponent(runID)}`
+}
+
+/**
+ * The Garnet app base URL for permalinks, mapped from the configured API
+ * host (dev-api → dev-app, …).
+ * @returns {string}
+ */
+export function resolveAppBaseURL() {
+    const apiURL = getConfiguredApiURL()
+    if (apiURL === "") {
+        return DEFAULT_APP_BASE_URL
+    }
+
+    try {
+        const url = new URL(apiURL)
+        const appHost = mapApiHostToAppHost(url.host)
+        return `${url.protocol}//${appHost}`
+    } catch {
+        return DEFAULT_APP_BASE_URL
+    }
+}
+
+/**
+ * @returns {string}
+ */
+function getConfiguredApiURL() {
+    if (typeof process.env.GARNET_API_URL === "string" && process.env.GARNET_API_URL !== "") {
+        return process.env.GARNET_API_URL
+    }
+
+    if (typeof process.env.INPUT_API_URL === "string" && process.env.INPUT_API_URL !== "") {
+        return process.env.INPUT_API_URL
+    }
+
     return ""
-  }
-
-  return `https://github.com/${repositoryPath}/actions/runs/${encodeURIComponent(runId)}`
-}
-
-/**
- * @returns {string}
- */
-function resolveAppBaseUrl() {
-  const apiUrl = getConfiguredApiUrl()
-  if (apiUrl === "") {
-    return DEFAULT_APP_BASE_URL
-  }
-
-  try {
-    const url = new URL(apiUrl)
-    const appHost = mapApiHostToAppHost(url.host)
-    return `${url.protocol}//${appHost}`
-  } catch {
-    return DEFAULT_APP_BASE_URL
-  }
-}
-
-/**
- * @returns {string}
- */
-function getConfiguredApiUrl() {
-  if (
-    typeof process.env.GARNET_API_URL === "string" &&
-    process.env.GARNET_API_URL !== ""
-  ) {
-    return process.env.GARNET_API_URL
-  }
-
-  if (
-    typeof process.env.INPUT_API_URL === "string" &&
-    process.env.INPUT_API_URL !== ""
-  ) {
-    return process.env.INPUT_API_URL
-  }
-
-  return ""
 }
 
 /**
@@ -803,115 +740,48 @@ function getConfiguredApiUrl() {
  * @returns {string}
  */
 function mapApiHostToAppHost(host) {
-  if (host === "dev-api.garnet.ai") {
-    return "dev-app.garnet.ai"
-  }
-  if (host === "staging-api.garnet.ai") {
-    return "staging-app.garnet.ai"
-  }
-  if (host === "api.garnet.ai") {
-    return "app.garnet.ai"
-  }
+    if (host === "dev-api.garnet.ai") {
+        return "dev-app.garnet.ai"
+    }
+    if (host === "staging-api.garnet.ai") {
+        return "staging-app.garnet.ai"
+    }
+    if (host === "api.garnet.ai") {
+        return "app.garnet.ai"
+    }
 
-  return host
+    return host
 }
 
 /**
- * @param {NormalizedProfile} profile
- * @returns {"passed" | "failed"}
+ * @typedef {Object} RunOrderKey
+ * @property {string} run_id
+ * @property {number} run_attempt
  */
-function getAssertionState(profile) {
-  return profile.assertions.some((assertion) => assertion.result === "fail")
-    ? "failed"
-    : "passed"
-}
 
 /**
- * @param {NormalizedProfile} profile
- * @returns {string}
- */
-function getAssertionBadge(profile) {
-  return getAssertionState(profile) === "failed" ? "🔴 Failed" : "✅ Passed"
-}
-
-/**
- * @param {NormalizedProfile} profile
- * @returns {boolean}
- */
-function hasNetworkData(profile) {
-  return (
-    profile.egress_peers.length > 0 ||
-    profile.telemetry.total_domains > 0 ||
-    profile.telemetry.total_connections > 0
-  )
-}
-
-/**
- * @param {ProfileResult} result
- * @returns {string}
- */
-function getResultIcon(result) {
-  if (result === "fail") {
-    return "🔴"
-  }
-  if (result === "pass" || result === "attention") {
-    return "✅"
-  }
-  return "❓"
-}
-
-/**
- * @param {ProfileResult} result
- * @returns {string}
- */
-function getResultIconText(result) {
-  if (result === "fail") {
-    return "🔴 fail"
-  }
-  if (result === "pass" || result === "attention") {
-    return "✅ pass"
-  }
-  return "❓ unknown"
-}
-
-/**
- * @param {{ run_id: string, run_attempt: number }} left
- * @param {{ run_id: string, run_attempt: number }} right
+ * @param {RunOrderKey} left
+ * @param {RunOrderKey} right
  * @returns {number}
  */
 function compareRuns(left, right) {
-  const leftRunId = toBigInt(left.run_id)
-  const rightRunId = toBigInt(right.run_id)
-  if (leftRunId > rightRunId) {
-    return 1
-  }
-  if (leftRunId < rightRunId) {
-    return -1
-  }
+    const leftRunID = toBigInt(left.run_id)
+    const rightRunID = toBigInt(right.run_id)
+    if (leftRunID > rightRunID) {
+        return 1
+    }
+    if (leftRunID < rightRunID) {
+        return -1
+    }
 
-  if (left.run_attempt > right.run_attempt) {
-    return 1
-  }
-  if (left.run_attempt < right.run_attempt) {
-    return -1
-  }
+    if (left.run_attempt > right.run_attempt) {
+        return 1
+    }
+    if (left.run_attempt < right.run_attempt) {
+        return -1
+    }
 
-  return 0
-}
-
-/**
- * @param {LegacyCommentState} state
- * @returns {CommentState}
- */
-function upgradeLegacyCommentState(state) {
-  return {
-    version: 2,
-    workflow_runs: state.profiles.reduce((accumulator, profile) => {
-      accumulator[getWorkflowKey(profile)] = state.latest_run
-      return accumulator
-    }, /** @type {Record<string, WorkflowRun>} */ ({})),
-    profiles: [...state.profiles].sort(compareProfiles),
-  }
+    return 0
 }
 
 /**
@@ -919,7 +789,7 @@ function upgradeLegacyCommentState(state) {
  * @returns {string}
  */
 function getWorkflowKey(profile) {
-  return getDisplayValue(profile.github.workflow, "unknown-workflow")
+    return getDisplayValue(profile.github.workflow, "unknown-workflow")
 }
 
 /**
@@ -927,7 +797,7 @@ function getWorkflowKey(profile) {
  * @returns {string}
  */
 function getProfileKey(profile) {
-  return `${getWorkflowKey(profile)}\u0000${getDisplayValue(profile.github.job, "unknown-job")}`
+    return `${getWorkflowKey(profile)}\u0000${getDisplayValue(profile.github.job, "unknown-job")}`
 }
 
 /**
@@ -936,23 +806,12 @@ function getProfileKey(profile) {
  * @returns {number}
  */
 function compareProfiles(left, right) {
-  const workflowCompare = getWorkflowKey(left).localeCompare(
-    getWorkflowKey(right),
-  )
-  if (workflowCompare !== 0) {
-    return workflowCompare
-  }
+    const workflowCompare = getWorkflowKey(left).localeCompare(getWorkflowKey(right))
+    if (workflowCompare !== 0) {
+        return workflowCompare
+    }
 
-  return left.github.job.localeCompare(right.github.job)
-}
-
-/**
- * @param {string} workflow
- * @param {string} job
- * @returns {string}
- */
-function formatWorkflowJob(workflow, job) {
-  return `${getDisplayValue(workflow, "Unknown workflow")} / ${getDisplayValue(job, "Unknown job")}`
+    return left.github.job.localeCompare(right.github.job)
 }
 
 /**
@@ -960,74 +819,11 @@ function formatWorkflowJob(workflow, job) {
  * @returns {bigint}
  */
 function toBigInt(value) {
-  try {
-    return BigInt(value)
-  } catch {
-    return 0n
-  }
-}
-
-/**
- * @param {unknown} value
- * @returns {ProfileResult}
- */
-function normalizeResult(value) {
-  const normalized = getString(value).toLowerCase()
-  if (
-    normalized === "pass" ||
-    normalized === "attention" ||
-    normalized === "fail"
-  ) {
-    return normalized
-  }
-  return "unknown"
-}
-
-/**
- * @param {unknown} value
- * @returns {number}
- */
-function getNumber(value) {
-  return typeof value === "number" ? value : 0
-}
-
-/**
- * @param {unknown} profile
- * @returns {EgressPeer[]}
- */
-function getProfileNetworkPeers(profile) {
-  const root = getOptionalRecord(profile)
-  const network = getOptionalRecord(root?.network)
-  const egress = getOptionalRecord(network?.egress)
-  return Array.isArray(egress?.peers) ? egress.peers : []
-}
-
-/**
- * @param {unknown} profile
- * @returns {NetworkTelemetry}
- */
-function getProfileNetworkTelemetry(profile) {
-  const root = getOptionalRecord(profile)
-  const telemetry = getOptionalRecord(root?.telemetry)
-  const network = getOptionalRecord(telemetry?.network)
-  const egress = getOptionalRecord(network?.egress)
-
-  return {
-    total_domains: getNumber(egress?.total_domains),
-    total_connections: getNumber(egress?.total_connections),
-  }
-}
-
-/**
- * @param {string} reportLink
- * @returns {string}
- */
-function buildProfileFooterLink(reportLink) {
-  if (reportLink === "") {
-    return ""
-  }
-
-  return ` · <a href="${escapeHtmlAttribute(reportLink)}">View full report ↗</a>`
+    try {
+        return BigInt(value)
+    } catch {
+        return 0n
+    }
 }
 
 /**
@@ -1036,41 +832,7 @@ function buildProfileFooterLink(reportLink) {
  * @returns {string}
  */
 function getDisplayValue(value, fallback) {
-  return value !== "" ? value : fallback
-}
-
-/**
- * @param {string} repository
- * @param {string} runId
- * @param {string} label
- * @returns {string}
- */
-function formatRunMarkdownLink(repository, runId, label) {
-  const runLink = buildGitHubRunLink(repository, runId)
-  if (runLink === "") {
-    return escapeMarkdown(label)
-  }
-
-  return `[${escapeMarkdown(label)}](${escapeMarkdownLink(runLink)})`
-}
-
-/**
- * @param {string} repository
- * @param {string} runId
- * @param {string} job
- * @returns {string}
- */
-function formatRunJob(repository, runId, job) {
-  /** @type {string[]} */
-  const parts = []
-  if (runId !== "") {
-    parts.push(formatRunMarkdownLink(repository, runId, runId))
-  }
-  if (job !== "") {
-    parts.push(escapeMarkdown(job))
-  }
-
-  return parts.length > 0 ? parts.join(" / ") : "-"
+    return value !== "" ? value : fallback
 }
 
 /**
@@ -1078,45 +840,6 @@ function formatRunJob(repository, runId, job) {
  * @returns {string}
  */
 function getString(value) {
-  return typeof value === "string" ? value : ""
+    return typeof value === "string" ? value : ""
 }
 
-/**
- * @param {string} value
- * @returns {string}
- */
-function escapeMarkdown(value) {
-  return value
-    .replaceAll("\\", "\\\\")
-    .replaceAll("|", "\\|")
-    .replaceAll("`", "\\`")
-    .replaceAll("\n", " ")
-}
-
-/**
- * @param {string} value
- * @returns {string}
- */
-function escapeMarkdownLink(value) {
-  return value.replaceAll(")", "%29")
-}
-
-/**
- * @param {string} value
- * @returns {string}
- */
-function escapeHtml(value) {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-}
-
-/**
- * @param {string} value
- * @returns {string}
- */
-function escapeHtmlAttribute(value) {
-  return escapeHtml(value)
-}

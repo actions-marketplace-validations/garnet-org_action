@@ -1,5 +1,8 @@
 import * as core from "@actions/core"
+import * as os from "node:os"
 import { run } from "./action.js"
+import { buildReportLink } from "./profile-comment.js"
+import { getEnv, isSupportedArch, isSupportedPlatform } from "./shared.js"
 
 // This is the main entry point for the action. It is called by the GitHub Actions
 // runtime. The action installs the Jibril security scanner and sets it up as a
@@ -8,66 +11,80 @@ import { run } from "./action.js"
 // logging directed to /var/log/jibril.log and /var/log/jibril.err.
 
 async function main() {
-  try {
-    // Save whether profiler4fun mode is enabled as a boolean.
-    const profiler4fun = core.getInput("profiler_4fun") === "true"
-
-    // Store as string for state passing to post.js.
-    core.saveState("profiler4fun", profiler4fun ? "true" : "")
-    core.saveState(
-      "selectedProfiler",
-      profiler4fun ? "profiler4fun" : "profiler",
-    )
-
-    // Save debug state for later retrieval.
-    const debug = core.getInput("debug") === "true"
-    core.saveState("debug", debug ? "true" : "")
-
-    const githubToken = core.getInput("github_token")
-    core.saveState("githubToken", githubToken)
-
-    // Set inputs as environment variables for the action
-    process.env.GARNET_API_TOKEN = core.getInput("api_token")
-
-    // Make the token available to both the main and post steps when provided.
-    if (githubToken !== "") {
-      process.env.GITHUB_TOKEN = githubToken
+    const platform = os.platform()
+    if (!isSupportedPlatform(platform)) {
+        core.info(`Garnet runtime monitoring requires Linux (eBPF-based). Skipping on ${platform}.`)
+        return
     }
-    process.env.GARNET_API_URL = core.getInput("api_url")
-    process.env.GARNETCTL_VERSION = core.getInput("garnetctl_version")
-    process.env.JIBRIL_VERSION = core.getInput("jibril_version")
-    process.env.DEBUG = core.getInput("debug")
 
-    // Set the default profiler printer file paths.
-    const profilerFile =
-      process.env.JIBRIL_PROFILER_FILE || "/var/log/jibril.profiler.out"
-    const profiler4funFile =
-      process.env.JIBRIL_PROFILER4FUN_FILE || "/var/log/jibril.profiler4fun.out"
-    const jsonProfilerFile =
-      process.env.JIBRIL_JSONPROFILER_FILE || "/var/log/jibril.profile.json"
-    process.env.JIBRIL_PROFILER_FILE = profilerFile
-    process.env.JIBRIL_PROFILER4FUN_FILE = profiler4funFile
-    process.env.JIBRIL_JSONPROFILER_FILE = jsonProfilerFile
-    core.saveState("profilerFile", profilerFile)
-    core.saveState("profiler4funFile", profiler4funFile)
-    core.saveState("jsonProfilerFile", jsonProfilerFile)
-    core.saveState(
-      "selectedProfilerFile",
-      profiler4fun ? profiler4funFile : profilerFile,
-    )
-
-    await run()
-  } catch (err) {
-    if (err instanceof Error) {
-      core.warning(
-        `Garnet action encountered an unexpected error and will continue without runtime monitoring: ${err.message}`,
-      )
-    } else {
-      core.warning(
-        `Garnet action encountered an unexpected error and will continue without runtime monitoring: ${String(err)}`,
-      )
+    const arch = os.arch()
+    if (!isSupportedArch(arch)) {
+        core.info(
+            `Garnet runtime monitoring requires x86_64 (jibril is only available for amd64). Skipping on ${arch}.`,
+        )
+        return
     }
-  }
+
+    try {
+        // Save debug state for later retrieval.
+        const debug = core.getInput("debug") === "true"
+        core.saveState("debug", debug ? "true" : "")
+
+        // Preview gates the Step Summary's assertions record (§8.5); the
+        // prod default renders the observation-only record.
+        const preview = core.getInput("preview") === "true"
+        core.saveState("preview", preview ? "true" : "")
+
+        const githubToken = core.getInput("github_token")
+        core.saveState("githubToken", githubToken)
+
+        // Set inputs as environment variables for the action
+        process.env.GARNET_API_TOKEN = core.getInput("api_token")
+
+        // Make the token available to both the main and post steps when provided.
+        if (githubToken !== "") {
+            process.env.GITHUB_TOKEN = githubToken
+        }
+        process.env.GARNET_API_URL = core.getInput("api_url")
+        process.env.JIBRIL_VERSION = core.getInput("jibril_version")
+        process.env.DEBUG = core.getInput("debug")
+
+        // The Run Profile permalink derives from the run id and the configured
+        // API host, so it is known up front — emit the declared report_url output
+        // here where later steps in the same job can consume it (post-step
+        // outputs are not visible to them).
+        core.setOutput(
+            "report_url",
+            buildReportLink({
+                repository: getEnv("GITHUB_REPOSITORY"),
+                run_id: getEnv("GITHUB_RUN_ID"),
+                job: getEnv("GITHUB_JOB"),
+            }),
+        )
+
+        // Set the default Run Profile printer file paths.
+        const profilerFile = process.env.JIBRIL_PROFILER_FILE || "/var/log/jibril.profiler.out"
+        const jsonProfilerFile = process.env.JIBRIL_JSONPROFILER_FILE || "/var/log/jibril.profile.json"
+        process.env.JIBRIL_PROFILER_FILE = profilerFile
+        process.env.JIBRIL_JSONPROFILER_FILE = jsonProfilerFile
+        core.saveState("profilerFile", profilerFile)
+        core.saveState("jsonProfilerFile", jsonProfilerFile)
+
+        const jibrilStarted = await run()
+        if (jibrilStarted) {
+            core.saveState("jibrilStarted", "true")
+        }
+    } catch (err) {
+        if (err instanceof Error) {
+            core.warning(
+                `Garnet action encountered an unexpected error and will continue without runtime monitoring: ${err.message}`,
+            )
+        } else {
+            core.warning(
+                `Garnet action encountered an unexpected error and will continue without runtime monitoring: ${String(err)}`,
+            )
+        }
+    }
 }
 
 main()

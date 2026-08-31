@@ -1,5 +1,5 @@
-// This script installs garnetctl and jibril, configures them, creates the
-// agent, fetches network policy, and sets up Jibril as a systemd service.
+// This script installs jibril, calls the control-plane API to create the
+// agent and fetch network policy, and sets up Jibril as a systemd service.
 
 import * as core from "@actions/core"
 import * as exec from "@actions/exec"
@@ -9,9 +9,11 @@ import * as fs from "node:fs/promises"
 import * as os from "node:os"
 import * as path from "node:path"
 import { pipeline } from "node:stream/promises"
-import * as tar from "tar"
 import { createGitHubContext, getProfileJobName, getWorkflowFilePath } from "./github-context.js"
-import { getEnv, getErrorMessage, pathExists, waitForDelay } from "./shared.js"
+import { resolveForkSkip } from "./fork-run.js"
+import { ControlPlaneClient } from "./control-plane/client.js"
+import { getEnv, getErrorMessage, isSupportedArch, isSupportedPlatform, pathExists, waitForDelay } from "./shared.js"
+import { OIDC_AUTH_FEATURE_FLAG, getGitHubIDToken, isMissingOIDCPermissionError, resolveOIDCAudience } from "./oidc.js"
 
 /**
  * @typedef {import("@actions/exec").ExecOptions} ExecOptions
@@ -22,32 +24,64 @@ import { getEnv, getErrorMessage, pathExists, waitForDelay } from "./shared.js"
  */
 
 const INSTPATH = "/usr/local/bin"
-
-/**
- * @typedef {{ exitCode?: number }} ExitCodeError
- */
+// Default Jibril sensor version: the same stable pin as the floating v2 tag,
+// so the sensor never floats under an unchanged action ref.
+const JIBRIL_STABLE_VERSION = "v2.16.0"
+// Stop ceiling for the jibril unit. On stop the daemon flushes its whole
+// event backlog and writes the JSON profile only when the flush completes;
+// the binary's stock TimeoutStopSec=600 has been observed SIGKILLing the
+// flush mid-way on ~60-minute jobs, losing the profile. The drop-in raises
+// the ceiling so heavy flushes complete; the post step reads the effective
+// value live and bounds its own wait to it.
+const JIBRIL_STOP_TIMEOUT_ENV = "GARNET_JIBRIL_STOP_TIMEOUT_SECONDS"
+const DEFAULT_JIBRIL_STOP_TIMEOUT_SECONDS = 1800
 
 // This function is the main entry point for the script.
+// Returns true when Jibril started successfully, false otherwise.
 export async function run() {
     let tmpDir = ""
     try {
         // Get the variables from the environment.
         const TOKEN = getEnv("GARNET_API_TOKEN")
         const API = getEnv("GARNET_API_URL", "https://api.garnet.ai")
-        let GARNETVER = getEnv("GARNETCTL_VERSION", "latest")
         let JIBRILVER = resolveJibrilVersion(getEnv("JIBRIL_VERSION", ""), getEnv("GITHUB_ACTION_REF", ""))
         const DEBUG = getEnv("DEBUG", "false")
 
+        const useOIDCAuth = getEnv(OIDC_AUTH_FEATURE_FLAG, "false") === "true"
+
         if (TOKEN === "") {
-            throw new Error("API token is required")
+            const forkSkip = await resolveForkSkip({
+                eventName: getEnv("GITHUB_EVENT_NAME"),
+                eventPath: getEnv("GITHUB_EVENT_PATH"),
+                repository: getEnv("GITHUB_REPOSITORY"),
+            })
+            if (forkSkip.skip) {
+                core.info(forkSkip.reason)
+                return false
+            }
         }
 
+        const controlPlaneAuth = await resolveControlPlaneAuth({
+            apiURL: API,
+            apiToken: TOKEN,
+            useOIDCAuth,
+        })
+
         // Prevent accidental leakage of tokens in logs.
-        core.setSecret(TOKEN)
+        if (TOKEN !== "") {
+            core.setSecret(TOKEN)
+        }
+        if (controlPlaneAuth.workflowToken !== "") {
+            core.setSecret(controlPlaneAuth.workflowToken)
+        }
         const GITHUB_TOKEN = getEnv("GITHUB_TOKEN", "")
-        if (GITHUB_TOKEN) core.setSecret(GITHUB_TOKEN)
+        if (GITHUB_TOKEN !== "") {
+            core.setSecret(GITHUB_TOKEN)
+        }
         const AI_TOKEN = getEnv("AI_TOKEN", "")
-        if (AI_TOKEN) core.setSecret(AI_TOKEN)
+        if (AI_TOKEN !== "") {
+            core.setSecret(AI_TOKEN)
+        }
 
         const workspace = getEnv("GITHUB_WORKSPACE")
         if (!workspace) {
@@ -60,100 +94,59 @@ export async function run() {
         }
 
         const platform = os.platform()
+        if (!isSupportedPlatform(platform)) {
+            core.warning(`Garnet runtime monitoring requires Linux (eBPF-based). Skipping on ${platform}.`)
+            return false
+        }
+
         const arch = os.arch()
-
-        // Sanitize the OS and architecture.
-        let GARNET_OS = ""
-        if (platform === "linux") {
-            GARNET_OS = "linux"
-        } else if (platform === "darwin") {
-            GARNET_OS = "darwin"
-        } else {
-            throw new Error(`Unsupported OS: ${platform}`)
+        if (!isSupportedArch(arch)) {
+            core.warning(
+                `Garnet runtime monitoring requires x86_64 (jibril is only available for amd64). Skipping on ${arch}.`,
+            )
+            return false
         }
 
-        // Sanitize the architecture.
-        let ALTARCH = ""
-        const archStr = String(arch)
-        if (archStr === "x64" || archStr === "x86_64") {
-            ALTARCH = "x86_64"
-        } else if (archStr === "arm64" || archStr === "aarch64") {
-            ALTARCH = "arm64"
-        } else {
-            throw new Error(`Unsupported architecture: ${arch}`)
-        }
-
-        if (GARNETVER !== "latest" && !GARNETVER.startsWith("v")) {
-            GARNETVER = `v${GARNETVER}`
-        }
         if (JIBRILVER !== "latest" && !JIBRILVER.startsWith("v")) {
             JIBRILVER = `v${JIBRILVER}`
         }
 
         core.info(`API server: ${API}`)
-        core.info(`Garnet Control Version: ${GARNETVER}`)
         core.info(`Jibril Version: ${JIBRILVER}`)
 
         // Create a temporary directory for the script to use.
         tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "garnet-"))
 
-        // Download garnetctl.
-        const garnetPrefix = "https://github.com/garnet-org/garnetctl-releases/releases"
-        let garnetUrl =
-            GARNETVER === "latest"
-                ? `${garnetPrefix}/latest/download/garnetctl_${GARNET_OS}_${ALTARCH}.tar.gz`
-                : `${garnetPrefix}/download/${GARNETVER}/garnetctl_${GARNET_OS}_${ALTARCH}.tar.gz`
-
-        core.info(`Downloading garnetctl: ${garnetUrl}`)
-
-        const garnetTarball = path.join(tmpDir, "garnetctl.tar.gz")
-        await downloadFile(garnetUrl, garnetTarball)
-        await extractTarGz(garnetTarball, tmpDir)
-
-        const garnetctlSrc = path.join(tmpDir, "garnetctl")
-        if (!(await pathExists(garnetctlSrc))) {
-            throw new Error("Failed to download garnetctl binary")
-        }
-
-        await execSudo(["mv", garnetctlSrc, `${INSTPATH}/garnetctl`])
-        await execSudo(["chmod", "+x", `${INSTPATH}/garnetctl`])
-
         // Download jibril
         const jibrilPrefix = "https://github.com/garnet-org/jibril-releases/releases"
-        let jibrilUrl =
+        let jibrilURL =
             JIBRILVER === "latest"
                 ? `${jibrilPrefix}/latest/download/jibril`
                 : `${jibrilPrefix}/download/${JIBRILVER}/jibril`
 
-        core.info(`Downloading jibril: ${jibrilUrl}`)
+        core.info(`Downloading jibril: ${jibrilURL}`)
 
         const jibrilDest = path.join(tmpDir, "jibril")
-        await downloadFile(jibrilUrl, jibrilDest)
+        await downloadFile(jibrilURL, jibrilDest)
+        if (!(await pathExists(jibrilDest))) {
+            throw new Error("Failed to download jibril binary")
+        }
         await execSudo(["mv", jibrilDest, `${INSTPATH}/jibril`])
         await execSudo(["chmod", "+x", `${INSTPATH}/jibril`])
 
-        // Configure garnetctl
-        core.info("Configuring garnetctl")
-        if (DEBUG === "true") core.debug(`$ ${INSTPATH}/garnetctl config set-baseurl ${API}`)
-        await exec.exec(`${INSTPATH}/garnetctl`, ["config", "set-baseurl", API])
-        if (DEBUG === "true") core.debug(`$ ${INSTPATH}/garnetctl config set-token ***`)
-        await exec.exec(`${INSTPATH}/garnetctl`, ["config", "set-token", TOKEN])
-
-        // Create github context
+        // Create github context.
         core.info("Creating github context")
+        const githubContext = /** @type {import("./control-plane/types.js").AgentGithubContext} */ (
+            await createGitHubContext()
+        )
 
-        if (DEBUG === "true") core.debug(`$ ${INSTPATH}/garnetctl version`)
-        const { stdout: versionOutput } = await execCapture(`${INSTPATH}/garnetctl`, ["version"])
-        // Extract the version from the output.
-        const versionMatch = versionOutput.match(/Version:\s*([^,]+)/)
-        const VERSION = versionMatch?.[1]?.trim() ?? ""
-
+        // Resolve runtime values for agent creation.
+        const VERSION = JIBRILVER
         const RUNNER_IP = getFirstIpv4() || "127.0.0.1"
 
-        // Get the system machine ID.
         let SYSTEM_MACHINE_ID = os.hostname()
-        const machineIdPaths = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-        for (const p of machineIdPaths) {
+        const machineIDPaths = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        for (const p of machineIDPaths) {
             if (await pathExists(p)) {
                 SYSTEM_MACHINE_ID = (await fs.readFile(p, "utf8")).trim()
                 break
@@ -163,66 +156,56 @@ export async function run() {
         const MACHINE_ID = SYSTEM_MACHINE_ID
         const profileJob = getProfileJobName()
         const HOSTNAME = `${os.hostname()}-${getEnv("GITHUB_RUN_ID")}-${profileJob}`
+        const AGENT_OS = normalizeAgentOs(os.platform())
+        const AGENT_ARCH = normalizeAgentArch(os.arch())
 
-        // Create the github context.
-        const githubContext = await createGitHubContext()
-        const githubContextPath = path.join(tmpDir, "github-context.json")
-        await fs.writeFile(githubContextPath, JSON.stringify(githubContext, null, 2))
+        // Internal test toggle: when true, we ask the control-plane to skip posting
+        // the profile GitHub App comment for this run.
+        const skipProfileGitHubComment = getEnv("GARNET_ACTION_SKIP_GITHUB_APP_COMMENT", "false") === "true"
 
-        // Create agent
+        const controlPlaneClient = new ControlPlaneClient({
+            baseURL: API,
+            projectToken: controlPlaneAuth.projectToken,
+            workflowToken: controlPlaneAuth.workflowToken,
+        })
+
+        // Create agent.
         core.info("Creating github agent")
 
-        // Create the agent.
-        let agentOutput = ""
-        try {
-            if (DEBUG === "true") core.debug(`$ ${INSTPATH}/garnetctl create agent ...`)
-            const agentResult = await execCapture(`${INSTPATH}/garnetctl`, [
-                "create",
-                "agent",
-                "--version",
-                VERSION,
-                "--ip",
-                RUNNER_IP,
-                "--hostname",
-                HOSTNAME,
-                "--machine-id",
-                MACHINE_ID,
-                "--kind",
-                "github",
-                "--context-file",
-                githubContextPath,
-            ])
-            agentOutput = agentResult.stdout
-        } catch (err) {
-            throw new Error(`Failed to create agent (exit code ${getExitCode(err) ?? 1})`)
-        }
-
-        // Parse the agent output.
         let AGENT_ID = ""
         let AGENT_TOKEN = ""
         try {
-            const agentInfo = JSON.parse(agentOutput)
-            if (typeof agentInfo !== "object" || agentInfo === null) {
-                throw new Error("Agent output is not a JSON object")
+            /** @type {import("./control-plane/types.js").CreateAgentRequest} */
+            const createAgentInput = {
+                os: AGENT_OS,
+                arch: AGENT_ARCH,
+                hostname: HOSTNAME,
+                version: VERSION,
+                ip: RUNNER_IP,
+                machine_id: MACHINE_ID,
+                kind: "github",
+                github_context: githubContext,
             }
 
-            if (typeof agentInfo.id !== "string") {
-                throw new Error("Agent output does not contain a valid 'id' field")
+            if (skipProfileGitHubComment) {
+                createAgentInput.labels = {
+                    "garnet.ai/skipProfileGitHubComment": "true",
+                }
             }
 
-            if (typeof agentInfo.agent_token !== "string") {
-                throw new Error("Agent output does not contain a valid 'agent_token' field")
-            }
-
-            AGENT_ID = agentInfo.id
-            AGENT_TOKEN = agentInfo.agent_token
-        } catch (_) {
-            throw new Error("Failed to parse agent output")
+            const createdAgent = await controlPlaneClient.createAgent(createAgentInput)
+            AGENT_ID = createdAgent.id
+            AGENT_TOKEN = createdAgent.agent_token
+        } catch (error) {
+            throw new Error(`Failed to create agent: ${getErrorMessage(error)}`)
         }
 
         if (AGENT_TOKEN) core.setSecret(AGENT_TOKEN)
 
         core.info(`Created agent with ID: ${AGENT_ID}`)
+
+        // The post step resolves the run's profile envelope ID from this agent.
+        core.saveState("agentID", AGENT_ID)
 
         // Get network policy
         core.info("Getting network policy")
@@ -235,24 +218,16 @@ export async function run() {
 
         core.info(`Fetching network policy for ${REPO_ID}/${WORKFLOW}...`)
 
-        // Fetch the network policy.
+        // Fetch and save the network policy.
         try {
-            if (DEBUG === "true") core.debug(`$ ${INSTPATH}/garnetctl get network-policy merged ...`)
-            await exec.exec(`${INSTPATH}/garnetctl`, [
-                "get",
-                "network-policy",
-                "merged",
-                "--repository-id",
-                REPO_ID,
-                "--workflow-name",
-                WORKFLOW,
-                "--format",
-                "yaml",
-                "--output",
-                NETPOLICY_PATH,
-            ])
-        } catch (err) {
-            throw new Error(`Failed to fetch network policy (exit code ${getExitCode(err) ?? 1})`)
+            const networkPolicyYaml = await controlPlaneClient.mergedNetPoliciesAsYAML({
+                repository_id: REPO_ID,
+                workflow_name: WORKFLOW,
+            })
+
+            await fs.writeFile(NETPOLICY_PATH, networkPolicyYaml)
+        } catch (error) {
+            throw new Error(`Failed to fetch network policy: ${getErrorMessage(error)}`)
         }
 
         if (!(await pathExists(NETPOLICY_PATH))) {
@@ -291,9 +266,8 @@ AI_TEMPERATURE=${getEnv("AI_TEMPERATURE", "0.3")}
 # Runner information
 RUNNER_ARCH=${getEnv("RUNNER_ARCH")}
 RUNNER_OS=${getEnv("RUNNER_OS")}
-# Jibril writes profile markdown to these files (one per printer)
+# Jibril writes profile outputs to these files
 JIBRIL_PROFILER_FILE=${getEnv("JIBRIL_PROFILER_FILE")}
-JIBRIL_PROFILER4FUN_FILE=${getEnv("JIBRIL_PROFILER4FUN_FILE")}
 JIBRIL_JSONPROFILER_FILE=${getEnv("JIBRIL_JSONPROFILER_FILE")}
 # GitHub context
 GITHUB_ACTION=${getEnv("GITHUB_ACTION", "__run")}
@@ -354,6 +328,17 @@ StandardOutput=append:/var/log/jibril.log
         const loggingConfPath = path.join(tmpDir, "logging.conf")
         await fs.writeFile(loggingConfPath, loggingConf)
         await execSudo(["cp", loggingConfPath, "/etc/systemd/system/jibril.service.d/logging.conf"])
+
+        // Raise the unit's stop ceiling so the shutdown event flush can
+        // complete and the JSON profile gets written on heavy jobs.
+        const stopTimeoutSeconds = resolveStopTimeoutSeconds(getEnv(JIBRIL_STOP_TIMEOUT_ENV, ""))
+        core.info(`Configuring Jibril stop timeout (${stopTimeoutSeconds}s)`)
+        const stopTimeoutConf = `[Service]
+TimeoutStopSec=${stopTimeoutSeconds}
+`
+        const stopTimeoutConfPath = path.join(tmpDir, "stop-timeout.conf")
+        await fs.writeFile(stopTimeoutConfPath, stopTimeoutConf)
+        await execSudo(["cp", stopTimeoutConfPath, "/etc/systemd/system/jibril.service.d/stop-timeout.conf"])
 
         // Verify installed files.
         if (DEBUG === "true") {
@@ -416,7 +401,7 @@ StandardOutput=append:/var/log/jibril.log
                 "Jibril service failed to start. The workflow will continue without runtime monitoring for this run.",
             )
             await dumpJibrilLogs()
-            return
+            return false
         }
 
         // Give the daemon a moment to settle so an immediate crash is surfaced here.
@@ -431,7 +416,7 @@ StandardOutput=append:/var/log/jibril.log
                 `Jibril service exited early with state '${serviceState || "unknown"}'. The workflow will continue without runtime monitoring for this run.`,
             )
             await dumpJibrilLogs()
-            return
+            return false
         }
 
         // Check Jibril service status.
@@ -457,11 +442,13 @@ StandardOutput=append:/var/log/jibril.log
         }
 
         core.info("Jibril service started successfully")
+        return true
     } catch (err) {
         core.warning(
             `Garnet runtime monitoring setup did not complete: ${getErrorMessage(err)}. The workflow will continue without runtime monitoring for this run.`,
         )
         await dumpJibrilLogs()
+        return false
     } finally {
         // Clean up the temporary directory.
         if (tmpDir !== "") {
@@ -471,23 +458,138 @@ StandardOutput=append:/var/log/jibril.log
 }
 
 /**
- * @param {unknown} err
- * @returns {number|undefined}
+ * @typedef {{
+ *   apiURL: string
+ *   apiToken: string
+ *   useOIDCAuth: boolean
+ * }} ResolveControlPlaneAuthInput
  */
-function getExitCode(err) {
-    if (typeof err !== "object" || err === null || !("exitCode" in err)) {
-        return undefined
+
+/**
+ * @typedef {{
+ *   projectToken: string
+ *   workflowToken: string
+ *   workflowTokenExpiresAt: string
+ * }} ControlPlaneAuth
+ */
+
+/**
+ * @param {ResolveControlPlaneAuthInput} input
+ * @returns {Promise<ControlPlaneAuth>}
+ */
+export async function resolveControlPlaneAuth(input) {
+    if (input.useOIDCAuth !== true) {
+        return {
+            projectToken: requireApiToken(input.apiToken),
+            workflowToken: "",
+            workflowTokenExpiresAt: "",
+        }
     }
 
-    const maybeError = /** @type {ExitCodeError} */ (err)
-    return typeof maybeError.exitCode === "number" ? maybeError.exitCode : undefined
+    const audience = resolveOIDCAudience(input.apiURL)
+
+    const unauthenticatedControlPlaneClient = new ControlPlaneClient({
+        baseURL: input.apiURL,
+    })
+
+    let exchanged
+    try {
+        const idToken = await getGitHubIDToken(audience)
+        exchanged = await unauthenticatedControlPlaneClient.exchangeGitHubOIDCForWorkflowToken(idToken)
+    } catch (error) {
+        const errorMessage = getErrorMessage(error)
+        if (isMissingOIDCPermissionError(errorMessage)) {
+            core.warning(
+                "github: OIDC token request failed because this workflow is missing 'id-token: write' permission. Falling back to 'api_token'.",
+            )
+        } else if (errorMessage.startsWith("OIDC token request failed")) {
+            core.warning(`github: ${errorMessage}. Falling back to 'api_token'.`)
+        } else {
+            core.warning(`OIDC exchange failed (${errorMessage}). Falling back to 'api_token'.`)
+        }
+
+        return {
+            projectToken: requireApiToken(input.apiToken),
+            workflowToken: "",
+            workflowTokenExpiresAt: "",
+        }
+    }
+
+    if (isTimestampExpired(exchanged.expiresAt)) {
+        core.warning("OIDC workflow token was already expired at issuance time. Retrying once.")
+
+        try {
+            const idToken = await getGitHubIDToken(audience)
+            exchanged = await unauthenticatedControlPlaneClient.exchangeGitHubOIDCForWorkflowToken(idToken)
+        } catch (error) {
+            const errorMessage = getErrorMessage(error)
+            if (errorMessage.startsWith("OIDC token request failed")) {
+                core.warning(`github: ${errorMessage}. Falling back to 'api_token'.`)
+            } else {
+                core.warning(`OIDC exchange retry failed (${errorMessage}). Falling back to 'api_token'.`)
+            }
+            return {
+                projectToken: requireApiToken(input.apiToken),
+                workflowToken: "",
+                workflowTokenExpiresAt: "",
+            }
+        }
+
+        if (isTimestampExpired(exchanged.expiresAt)) {
+            core.warning("OIDC workflow token remains expired after retry. Falling back to 'api_token'.")
+            return {
+                projectToken: requireApiToken(input.apiToken),
+                workflowToken: "",
+                workflowTokenExpiresAt: "",
+            }
+        }
+    }
+
+    core.info("Using OIDC workflow token for control-plane requests")
+
+    return {
+        projectToken: "",
+        workflowToken: exchanged.workflowToken,
+        workflowTokenExpiresAt: exchanged.expiresAt,
+    }
+}
+
+/**
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isTimestampExpired(value) {
+    if (value === "") {
+        return true
+    }
+
+    const expiresAtMs = Date.parse(value)
+    if (Number.isNaN(expiresAtMs)) {
+        return true
+    }
+
+    return expiresAtMs <= Date.now()
+}
+
+/**
+ * @param {string} token
+ * @returns {string}
+ */
+function requireApiToken(token) {
+    if (token !== "") {
+        return token
+    }
+
+    throw new Error(
+        "Input 'api_token' is required when OIDC authentication is unavailable. This commonly happens on pull requests from forks, where repository secrets are not exposed to workflows, or when 'id-token: write' permission is not granted. Add/verify that your workflow passes a valid token to this input, grant 'id-token: write', or conditionally skip this action for forked PRs.",
+    )
 }
 
 /**
  * @param {string} inputVersion
  * @param {string} actionRef
  */
-function resolveJibrilVersion(inputVersion, actionRef) {
+export function resolveJibrilVersion(inputVersion, actionRef) {
     const v = String(inputVersion || "").trim()
     if (v) return v
 
@@ -500,10 +602,28 @@ function resolveJibrilVersion(inputVersion, actionRef) {
     // - action@v1 stays pinned (do not change)
     if (ref === "v0") return "v0.0"
     if (ref === "v1") return "v2.10.4"
-    if (ref === "v2") return "v2.10.8"
+    if (ref === "v2") return JIBRIL_STABLE_VERSION
 
-    // Default for other refs (branch/SHA/etc).
-    return "latest"
+    // Every other ref (branch/SHA/exact tag) gets the same stable pin as v2:
+    // a root eBPF binary must not change under an unchanged action ref.
+    return JIBRIL_STABLE_VERSION
+}
+
+/**
+ * Resolves the stop ceiling written into the unit's drop-in. An explicit
+ * positive-integer environment override wins; otherwise the default is used.
+ * @param {string} overrideValue
+ * @returns {number}
+ */
+export function resolveStopTimeoutSeconds(overrideValue) {
+    const text = String(overrideValue === undefined || overrideValue === null ? "" : overrideValue).trim()
+    if (text !== "" && /^\d+$/.test(text)) {
+        const parsed = Number.parseInt(text, 10)
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+            return parsed
+        }
+    }
+    return DEFAULT_JIBRIL_STOP_TIMEOUT_SECONDS
 }
 
 /**
@@ -564,10 +684,10 @@ async function execSudo(args, options = {}) {
  */
 async function downloadFile(url, destPath, opts = {}) {
     const { maxRedirects = 10, timeoutMs = 60_000, enforceHttps = true } = opts
-    const requestUrl = String(url || "")
+    const requestURL = String(url || "")
 
-    if (enforceHttps && !requestUrl.startsWith("https://")) {
-        throw new Error(`Refusing to download over non-HTTPS: ${requestUrl}`)
+    if (enforceHttps && !requestURL.startsWith("https://")) {
+        throw new Error(`Refusing to download over non-HTTPS: ${requestURL}`)
     }
 
     const client = new HttpClient("garnet-action", undefined, {
@@ -577,12 +697,12 @@ async function downloadFile(url, destPath, opts = {}) {
     })
 
     try {
-        const response = await client.get(requestUrl)
+        const response = await client.get(requestURL)
         const statusCode = response.message.statusCode ?? 0
 
         if (statusCode !== 200) {
             response.message.resume()
-            throw new Error(`Failed to download ${requestUrl}: HTTP ${statusCode}`)
+            throw new Error(`Failed to download ${requestURL}: HTTP ${statusCode}`)
         }
 
         await pipeline(response.message, createWriteStream(destPath, { mode: 0o600 }))
@@ -590,15 +710,6 @@ async function downloadFile(url, destPath, opts = {}) {
         await fs.rm(destPath, { force: true }).catch(() => {})
         throw error
     }
-}
-
-/**
- * This function extracts a tarball to a destination directory.
- * @param {string} tarballPath
- * @param {string} destDir
- */
-async function extractTarGz(tarballPath, destDir) {
-    await tar.extract({ file: tarballPath, cwd: destDir })
 }
 
 // Returns the first non-internal IPv4 address from network interfaces.
@@ -615,6 +726,34 @@ function getFirstIpv4() {
         }
     }
     return null
+}
+
+/**
+ * @param {NodeJS.Platform} platform
+ * @returns {string}
+ */
+function normalizeAgentOs(platform) {
+    if (platform === "win32") {
+        return "windows"
+    }
+
+    return platform
+}
+
+/**
+ * @param {string} arch
+ * @returns {string}
+ */
+function normalizeAgentArch(arch) {
+    if (arch === "x64") {
+        return "amd64"
+    }
+
+    if (arch === "arm64") {
+        return "arm64"
+    }
+
+    return arch
 }
 
 /**

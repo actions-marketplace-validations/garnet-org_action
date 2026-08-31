@@ -38,6 +38,36 @@ export function getOptionalRecord(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+export function getOptionalString(value) {
+  return typeof value === "string" && value !== "" ? value : undefined
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number | undefined}
+ */
+export function getOptionalNumber(value) {
+  return typeof value === "number" ? value : undefined
+}
+
+/**
+ * @param {...unknown} values
+ * @returns {string}
+ */
+export function firstNonEmptyString(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value !== "") {
+      return value
+    }
+  }
+
+  return ""
+}
+
+/**
  * @param {string} filePath
  * @returns {Promise<boolean>}
  */
@@ -58,4 +88,22 @@ export function waitForDelay(delayMs) {
   return new Promise((resolve) => {
     setTimeout(resolve, delayMs)
   })
+}
+
+/**
+ * Returns true only on Linux, where Jibril (eBPF-based) can run.
+ * @param {string} platform - value from os.platform()
+ * @returns {boolean}
+ */
+export function isSupportedPlatform(platform) {
+  return platform === "linux"
+}
+
+/**
+ * Returns true only on x86_64, the only architecture jibril is built for.
+ * @param {string} arch - value from os.arch()
+ * @returns {boolean}
+ */
+export function isSupportedArch(arch) {
+  return arch === "x64" || arch === "x86_64"
 }
